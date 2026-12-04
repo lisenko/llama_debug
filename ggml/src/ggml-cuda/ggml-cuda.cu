@@ -1059,7 +1059,8 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
-    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    // The meta backend can initialize quantized KV tensors before assigning their data pointer.
+    if (ggml_is_quantized(tensor->type) && tensor->data != nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
@@ -1397,6 +1398,7 @@ struct ggml_backend_cuda_comm_context {
 
 #ifdef GGML_USE_NCCL
     std::vector<ncclComm_t>     comms;
+    bool                       nccl_force_fp32 = false;
 #endif // GGML_USE_NCCL
 
     ~ggml_backend_cuda_comm_context() {
@@ -1410,8 +1412,8 @@ struct ggml_backend_cuda_comm_context {
 };
 
 #ifdef GGML_USE_NCCL
-// AllReduce via NCCL. Reduces as FP32 for small tensors and BF16 for large
-// tensors (bandwidth-bound), then converts back to FP32.
+// AllReduce via NCCL. Uses FP32 for small tensors or legacy local GPUs.
+// Otherwise converts large tensors to BF16 for the reduction.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
     const int64_t ne = ggml_nelements(tensors[0]);
@@ -1432,7 +1434,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 
     // For small tensors, simply reduce them as FP32.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
-    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
+    if (comm_ctx->nccl_force_fp32 || (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
@@ -1603,6 +1605,10 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ret->comms.resize(n);
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
+        ret->nccl_force_fp32 = std::any_of(ret->dev_ids.begin(), ret->dev_ids.end(), [&info](int device) {
+            const int cc = info.devices[device].cc;
+            return GGML_CUDA_CC_IS_NVIDIA(cc) && !fast_bf16_hardware_available(cc);
+        });
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
         return;
     }
@@ -2015,6 +2021,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const void * beta = traits::get_beta();
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(cc);
+    // The GEMM Ex APIs require compute capability 5.0 or above.
+    const bool use_typed_gemm = nvidia && cc < GGML_CUDA_CC_MAXWELL;
+    GGML_ASSERT(!use_typed_gemm || compute_type == GGML_TYPE_F32);
+    const auto gemm_algo = nvidia && cc < GGML_CUDA_CC_VOLTA ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+
     bool prefer_f32_output = false;
     if (compute_type == GGML_TYPE_F16) {
         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
@@ -2063,23 +2075,32 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    gemm_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
         const int64_t smb = ne12 == 1 ? s13 : s12;
 
         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
-        // use cublasGemmStridedBatchedEx
-        CUBLAS_CHECK(
-        cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, src0_ptr, cu_data_type_a, s01, sma,     // strideA
-                       src1_ptr, cu_data_type_b, s11, smb,     // strideB
-                beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
-                ne12*ne13,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (use_typed_gemm) {
+            CUBLAS_CHECK(
+                cublasSgemmStridedBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        (const float *) alpha, (const float *) src0_ptr, s01, sma,
+                                               (const float *) src1_ptr, s11, smb,
+                        (const float *) beta,  (float       *)  dst_ptr, ldc, ne1*ldc,
+                        ne12*ne13));
+        } else {
+            CUBLAS_CHECK(
+                cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, s01, sma,
+                               src1_ptr, cu_data_type_b, s11, smb,
+                        beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc,
+                        ne12*ne13,
+                        cu_compute_type,
+                        gemm_algo));
+        }
     } else {
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
@@ -2109,15 +2130,28 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         CUDA_CHECK(cudaGetLastError());
 
-        CUBLAS_CHECK(
-        cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
-                       (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
-                beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
-                ne23,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (use_typed_gemm) {
+            const auto src0_batch = reinterpret_cast<const float * const *>(ptrs_src.get());
+            const auto src1_batch = reinterpret_cast<const float * const *>(ptrs_src.get() + ne23);
+            const auto dst_batch  = reinterpret_cast<float * const *>(ptrs_dst.get());
+            CUBLAS_CHECK(
+                cublasSgemmBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        (const float *) alpha, src0_batch, s01,
+                                               src1_batch, s11,
+                        (const float *) beta,   dst_batch, ldc,
+                        ne23));
+        } else {
+            CUBLAS_CHECK(
+                cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, ptrs_src.get(),        cu_data_type_a, s01,
+                               ptrs_src.get() + ne23, cu_data_type_b, s11,
+                        beta,  ptrs_dst.get(),        cu_data_type,   ldc,
+                        ne23,
+                        cu_compute_type,
+                        gemm_algo));
+        }
     }
 
     // Convert output back to F32 if needed
@@ -2138,13 +2172,8 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
-    } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
-            compute_type = GGML_TYPE_F32;
-        }
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
-            compute_type = GGML_TYPE_F32;
-        }
+    } else if (compute_type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_AMD(cc) && !fast_bf16_hardware_available(cc) && src1->ne[1] > 32) {
+        compute_type = GGML_TYPE_F32;
     }
     // F16 is the only compute type that can not satisfy a request for BF16
     if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
@@ -2166,9 +2195,19 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         } else if (env_cpp == "bf16") {
             compute_type = GGML_TYPE_BF16;
         } else if (env_cpp != "auto") {
-            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
+            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s\n", __func__, env_cpp.c_str());
         }
     }
+
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && (cc < GGML_CUDA_CC_MAXWELL || (cc < GGML_CUDA_CC_AMPERE && compute_type == GGML_TYPE_BF16))) {
+        compute_type = GGML_TYPE_F32;
+    }
+
+    static std::once_flag log_compute_type[GGML_CUDA_MAX_DEVICES];
+    std::call_once(log_compute_type[ctx.device], [&] {
+        GGML_LOG_INFO("ggml_cuda_mul_mat_cublas: device %d (CC %d), cuBLAS compute type: %s\n",
+                      ctx.device, cc, ggml_type_name(compute_type));
+    });
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
@@ -3512,8 +3551,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    static const bool enable_legacy_graphs = ggml_cuda_env_flag("GGML_CUDA_ENABLE_LEGACY_GRAPHS");
 
-    if (graph->instances.empty()) {
+    if (!enable_legacy_graphs && graph->instances.empty()) {
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);

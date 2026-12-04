@@ -172,6 +172,10 @@ if (CUDAToolkit_FOUND)
         endif()
     else()
         target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+        if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_BACKEND_DL)
+            # Downstream links must also find CUDA libraries in non-system toolkit directories.
+            target_link_options(ggml-cuda INTERFACE "LINKER:-rpath-link,${CUDAToolkit_LIBRARY_DIR}")
+        endif()
     endif()
 
     if (GGML_CUDA_NO_VMM)

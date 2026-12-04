@@ -248,6 +248,20 @@ GeForce RTX 3070      8.6
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;89"
 ```
 
+### Tesla K80 and GTX 1070 Ti on Linux
+
+Use CUDA Toolkit 11.8, GCC/G++ 11, CMake 3.23 or later, and Ninja. Ubuntu 22.04 provides compatible system headers. NVIDIA Linux driver 470.256.02 supports both cards. The preset builds native device code for `sm_37` and `sm_61`, so the driver does not need to JIT CUDA 11.8 PTX. It disables NCCL and supports layer splitting across the visible GPUs.
+
+```bash
+cmake --preset linux-cuda-k80-1070ti \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-11.8/bin/nvcc
+cmake --build build-linux-cuda-k80-1070ti --target llama-cli --parallel
+./build-linux-cuda-k80-1070ti/bin/llama-cli --list-devices
+./build-linux-cuda-k80-1070ti/bin/llama-cli -m model.gguf -ngl all --split-mode layer
+```
+
+A Tesla K80 has two GPU chips and can appear as two CUDA devices alongside the GTX 1070 Ti. See [the supported GPU list for driver 470.256.02](https://download.nvidia.com/XFree86/Linux-x86_64/470.256.02/README/supportedchips.html).
+
 ### Overriding the CUDA Version
 
 If you have multiple CUDA installations on your system and want to compile llama.cpp for a specific one, e.g. for CUDA 11.7 installed under `/opt/cuda-11.7`:
@@ -309,6 +323,10 @@ Consider setting `CUDA_SCALE_LAUNCH_QUEUES=4x`, which increases the CUDA command
 
 Override default, speed-optimized compute types for cuBLAS matrix multiplications.
 Legal values: `auto`, `f16`, `fp16`, `bf16`, `f32`, `fp32`.
+
+#### GGML_CUDA_ENABLE_LEGACY_GRAPHS
+
+Set `GGML_CUDA_ENABLE_LEGACY_GRAPHS=1` to try CUDA Graphs on pre-Volta NVIDIA devices in a build with CUDA Graphs enabled. `GGML_CUDA_DISABLE_GRAPHS` takes precedence.
 
 #### GGML_CUDA_MMQ_PREC
 

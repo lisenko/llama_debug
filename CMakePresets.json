@@ -66,6 +66,20 @@
     { "name": "x64-linux-gcc-release", "inherits": [ "base", "x64-linux-gcc", "release" ] },
     { "name": "x64-linux-gcc-reldbg", "inherits": [ "base", "x64-linux-gcc", "reldbg" ] },
     { "name": "x64-linux-gcc+static-release", "inherits": [ "base", "x64-linux-gcc", "release", "static" ] },
+    {
+        "name": "linux-cuda-k80-1070ti",
+        "displayName": "Linux CUDA 11.8 for Tesla K80 and GTX 1070 Ti",
+        "inherits": [ "base", "release" ],
+        "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+        "cacheVariables": {
+            "CMAKE_C_COMPILER": "gcc-11",
+            "CMAKE_CXX_COMPILER": "g++-11",
+            "CMAKE_CUDA_HOST_COMPILER": "g++-11",
+            "CMAKE_CUDA_ARCHITECTURES": "37-real;61-real",
+            "GGML_CUDA": "ON",
+            "GGML_CUDA_NCCL": "OFF"
+        }
+    },
 
     { "name": "arm64-windows-llvm-debug", "inherits": [ "base", "arm64-windows-llvm", "debug" ] },
     { "name": "arm64-windows-llvm-release", "inherits": [ "base", "arm64-windows-llvm", "reldbg" ] },
